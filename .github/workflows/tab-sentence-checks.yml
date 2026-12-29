@@ -78,7 +78,25 @@ jobs:
           CI: '1'
           EXPO_NO_TELEMETRY: '1'
       - name: Install SDK tooling
-        run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'ndk;27.1.12297006' 'cmake;3.22.1'
+        run: |
+          sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$RUNNER_TEMP/android-sdk}}"
+          if [ -d "$sdk" ] && [ ! -w "$sdk" ]; then sdk="$RUNNER_TEMP/android-sdk"; fi
+          mkdir -p "$sdk/cmdline-tools"
+          manager="$(find "$sdk/cmdline-tools" -path '*/bin/sdkmanager' -type f -print -quit)"
+          if [ -z "$manager" ]; then
+            tools_dir="$(mktemp -d)"
+            curl --fail --location --retry 3 -o "$tools_dir/tools.zip" https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+            unzip -q "$tools_dir/tools.zip" -d "$tools_dir"
+            mv "$tools_dir/cmdline-tools" "$sdk/cmdline-tools/stage3"
+            manager="$sdk/cmdline-tools/stage3/bin/sdkmanager"
+          fi
+          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk" >> "$GITHUB_ENV"
+          echo "$(dirname "$manager")" >> "$GITHUB_PATH"
+          set +o pipefail
+          yes | "$manager" --sdk_root="$sdk" --licenses >/dev/null
+          set -o pipefail
+          "$manager" --sdk_root="$sdk" 'platforms;android-36' 'build-tools;36.0.0' 'ndk;27.1.12297006' 'cmake;3.22.1'
       - name: Build standalone release-mode APK with test signing
         run: |
           cd android
