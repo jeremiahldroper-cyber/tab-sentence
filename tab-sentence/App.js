@@ -393,9 +393,36 @@ const handleFretBtn = useCallback((fret) => {
 
   const copyToClipboard = useCallback(async () => {
     if (!tabText) return;
-    try { await Clipboard.setStringAsync(tabText); flashMsg("✓ Copied!"); }
+    try {
+      let copied;
+      if (Platform.OS === "web") {
+        // Expo's web fallback may report success even when execCommand returns
+        // false. Verify the browser result rather than claiming a failed copy.
+        try {
+          await navigator.clipboard.writeText(tabText);
+          copied = true;
+        } catch (_) {
+          const previousFocus = document.activeElement;
+          const field = document.createElement("textarea");
+          field.value = tabText;
+          field.setAttribute("readonly", "");
+          field.style.cssText = "position:fixed;left:0;top:0;opacity:0;pointer-events:none";
+          document.body.appendChild(field);
+          try {
+            field.select();
+            copied = document.execCommand("copy") === true;
+          } finally {
+            field.remove();
+            previousFocus?.focus?.({ preventScroll: true });
+          }
+        }
+      } else {
+        copied = await Clipboard.setStringAsync(tabText);
+      }
+      flashMsg(copied ? "✓ Copied!" : "Copy failed");
+    }
     catch (_) { flashMsg("Copy failed"); }
-  }, [tabText]);
+  }, [tabText, flashMsg]);
 
   const shareTab = useCallback(async () => {
     if (!tabText) return;
@@ -443,9 +470,19 @@ const updateLoadedTab = useCallback(() => {
 }, [resetButtonInput, flashMsg]);
 
   const deleteTab = useCallback((id) => {
+    const remove = () => {
+      setSavedTabs(prev => prev.filter(t => t.id !== id));
+      setLoadedTabId(current => current === id ? null : current);
+    };
+    // React Native Web's Alert.alert is a no-op. Use a real confirmation
+    // in the browser while keeping the existing Android/iOS dialog.
+    if (Platform.OS === "web") {
+      if (window.confirm("Remove this saved tab?")) remove();
+      return;
+    }
     Alert.alert("Delete Tab", "Remove this saved tab?", [
       { text: "Cancel", style: "cancel" },
-      { text: "Delete", style: "destructive", onPress: () => setSavedTabs(prev => prev.filter(t => t.id !== id)) },
+      { text: "Delete", style: "destructive", onPress: remove },
     ]);
   }, []);
 
@@ -478,6 +515,8 @@ const updateLoadedTab = useCallback(() => {
 
         <TextInput
           ref={inputRef}
+          testID="tab-input"
+          accessibilityLabel="Tab sentence input"
           style={s.inputField}
           value={input}
           onChangeText={text => { resetButtonInput(); setInput(text); }}
@@ -619,14 +658,14 @@ const updateLoadedTab = useCallback(() => {
           horizontal={false}
           nestedScrollEnabled
         >
-          <ScrollView horizontal showsHorizontalScrollIndicator>
+          <ScrollView testID="tab-preview-scroll" horizontal showsHorizontalScrollIndicator>
             {outputLines.length === 0 ? (
               <Text style={[s.tabPlaceholder, { color: T.textHint }]}>
                 {"Tab preview will appear here.\nEnter notation above to start."}
               </Text>
             ) : (
               <View>
-                <Text selectable allowFontScaling={false} style={[s.tabLine, { color: T.tabText }]}>{tabText}</Text>
+                <Text testID="tab-preview-text" selectable allowFontScaling={false} style={[s.tabLine, { color: T.tabText }]}>{tabText}</Text>
               </View>
             )}
           </ScrollView>
@@ -693,7 +732,7 @@ const updateLoadedTab = useCallback(() => {
           <View key={tab.id} style={s.card}>
             <View style={s.cardRow}>
               <Text style={[s.cardLabel, { color: T.text, flex: 1 }]}>{tab.name}</Text>
-              <TouchableOpacity onPress={() => deleteTab(tab.id)}>
+              <TouchableOpacity accessibilityRole="button" accessibilityLabel={`Delete ${tab.name}`} onPress={() => deleteTab(tab.id)}>
                 <Text style={{ color: T.red, fontWeight: "700" }}>✕</Text>
               </TouchableOpacity>
             </View>

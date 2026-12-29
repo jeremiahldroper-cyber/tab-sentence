@@ -25,3 +25,25 @@ No mobile emulator, network request or third-party packages are needed for these
 
 ## Not in this change
 Custom tuning editor, dedicated file export, full Android/web build and deployment checks, CI workflow and app version bump. Keep these separate.
+
+## Stage 3 — browser and Android bundle validation
+
+The original project did not include the dependencies Expo needs to export a web app. Install the updated lockfile with `npm ci`; web support now includes React DOM, React Native Web and Expo Metro Runtime. Expo Font and Status Bar are aligned with the SDK 54 bundled versions; Expo System UI enables the existing automatic Android theme setting. The native version, package identifier and EAS project are unchanged.
+
+Run:
+
+```sh
+npm ci
+npm test
+npx expo install --check
+npm run build:web
+npx playwright install chromium
+npm run test:web
+npx expo export --platform android
+```
+
+The browser tests exercise the actual exported app: 390×844 phone-sized and 1280×800 desktop views, a synthetic pre-existing library, live shorthand/cross-string/compound/chord conversion, multiline and multi-digit alignment, success and denial of clipboard access, all eight tuning presets, note/chord controls, clearing pending selection on tuning changes, horizontal scrolling and wrapping, glossary navigation, and save/update/reload/delete/cancel. `WEB_EXPORT_DIR` selects an alternate export directory; `CHROMIUM_BIN` selects an already installed compatible Chromium executable.
+
+Stage 3 local verification: a clean `npm ci` succeeded; 51 Node tests and 3 browser integration scenarios passed; SDK dependency check reported no version mismatches; web and Android JavaScript exports succeeded. The two real web regressions found and repaired were a misleading clipboard-success notification on denied copies and a no-op delete confirmation in React Native Web. The original UI and native confirmation dialog are retained.
+
+Android JavaScript bundle export is **not** a native APK build or a test on a physical Android device. Device validation still needs to cover safe-area/keyboard behaviour, native clipboard, hardware Back, horizontally scrolling long previews and the saved library. The build environment could not obtain the Android SDK manifest; no native APK was produced by the local test. Do not merge or release solely on the strength of bundle exports. If making a standalone preview, use an isolated application ID (`com.jerry.tabsentence.preview`), a distinct app name and test signing only; never overwrite the installed production app or use its Play signing credentials.
