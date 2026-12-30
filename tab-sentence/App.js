@@ -15,12 +15,14 @@ import {
   Linking,
   Platform,
   useColorScheme,
-  Dimensions,
+  useWindowDimensions,
   Image,
 } from "react-native";
 import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import * as Clipboard from "expo-clipboard";
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import { PRESETS, getDifferentiatedLabels, buildTab } from "./tabEngine";
+import { readSavedState, writeSavedState } from "./storage";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
@@ -28,27 +30,6 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 
 const MONO = Platform.select({ android: "monospace", ios: "Courier New", default: "monospace" });
 const BMAC_URL = "https://buymeacoffee.com/Bullfrog";
-
-const STORAGE_INPUT    = "@tabsentence_input";
-const STORAGE_TUNING   = "@tabsentence_tuning_key";
-const STORAGE_SAVED    = "@tabsentence_saved";
-const STORAGE_DARKMODE = "@tabsentence_darkmode";
-const STORAGE_WRAP     = "@tabsentence_wrap";
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tuning Presets
-// ─────────────────────────────────────────────────────────────────────────────
-
-const PRESETS = {
-  "Standard Guitar":   { strings: ["e4","B3","G3","D3","A2","E2"] },
-  "Drop D":            { strings: ["e4","B3","G3","D3","A2","D2"] },
-  "Open G":            { strings: ["D4","B3","G3","D3","G2","D2"] },
-  "DADGAD":            { strings: ["D4","A3","G3","D3","A2","D2"] },
-  "Bass":              { strings: ["G2","D2","A1","E1"] },
-  "5-String Bass":     { strings: ["G2","D2","A1","E1","B0"] },
-  "Ukulele":           { strings: ["A4","E4","C4","G4"] },
-  "Baritone Ukulele":  { strings: ["E3","B2","G2","D2"] },
-};
 
 const PRESET_KEYS = Object.keys(PRESETS);
 
@@ -136,311 +117,84 @@ function makeTheme(dark) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// String label helpers (differentiated labels for duplicate note names)
-// ─────────────────────────────────────────────────────────────────────────────
-
-function parseStringEntry(s) {
-  // s like "e4", "B3", "D2"
-  const trimmed = s.trim();
-  const octaveMatch = trimmed.match(/^([A-Ga-g]+)(\d+)$/);
-  if (octaveMatch) {
-    return { name: octaveMatch[1], octave: parseInt(octaveMatch[2]), full: trimmed };
-  }
-  return { name: trimmed, octave: 0, full: trimmed };
-}
-
-function getDifferentiatedLabels(strings) {
-  // Returns map of full string key -> display label
-  const parsed = strings.map(parseStringEntry);
-  const groups = {};
-  parsed.forEach(p => {
-    const key = p.name.toLowerCase();
-    if (!groups[key]) groups[key] = [];
-    groups[key].push(p);
-  });
-  const labels = {};
-  parsed.forEach(p => {
-    const key = p.name.toLowerCase();
-    const group = groups[key];
-    if (group.length === 1) {
-      labels[p.full] = p.name;
-    } else if (group.length === 2) {
-      // Sort by octave: highest pitch = lowercase, lowest = uppercase
-      const sorted = [...group].sort((a, b) => b.octave - a.octave);
-      labels[sorted[0].full] = sorted[0].name.toLowerCase();
-      labels[sorted[1].full] = sorted[1].name.toUpperCase();
-    } else {
-      // Multiple — prefix octave
-      group.forEach(g => {
-        labels[g.full] = `${g.octave}${g.name.toLowerCase()}`;
-      });
-    }
-  });
-  return labels;
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Tab Parser (ported from App.js original, enhanced)
-// ─────────────────────────────────────────────────────────────────────────────
-
-function resolveString(label, strings, labelsMap) {
-  // Try exact match on differentiated label first
-  for (const s of strings) {
-    if (labelsMap[s] === label) return s;
-  }
-  // Case-insensitive on differentiated label
-  for (const s of strings) {
-    if ((labelsMap[s] || "").toLowerCase() === label.toLowerCase()) return s;
-  }
-  // Fall back to first char match
-  const letter = label[0];
-  for (const s of strings) {
-    if (s[0].toLowerCase() === letter.toLowerCase()) return s;
-  }
-  return null;
-}
-
-function parseEvents(input, strings, labelsMap) {
-  const events = [];
-  let i = 0;
-const n = input.length;
-let safetyCounter = 0;
-const SAFETY_LIMIT = n * 10 + 1000;
-
-  // Build sorted label list (longest first to avoid prefix issues)
-  const labelsSorted = strings
-    .map(s => ({ string: s, label: labelsMap[s] || s[0] }))
-    .sort((a, b) => b.label.length - a.label.length);
-
-  function getMatchingString(pos) {
-  // Exact case match first (respects e vs E differentiation)
-  for (const { string, label } of labelsSorted) {
-    if (input.slice(pos, pos + label.length) === label) {
-      return { string, labelLen: label.length };
-    }
-  }
-  // Case-insensitive fallback only if no exact match found
-  for (const { string, label } of labelsSorted) {
-    if (input.slice(pos, pos + label.length).toLowerCase() === label.toLowerCase()) {
-      return { string, labelLen: label.length };
-    }
-  }
-  return null;
-}
-
-  function readFret(pos) {
-    let j = pos;
-    if (j < n && input[j] === "x") return { fret: "x", end: j + 1 };
-    let num = "";
-    while (j < n && /[0-9]/.test(input[j])) { num += input[j]; j++; }
-    return { fret: num, end: j };
-  }
-
-  function readTechniques(pos, fret) {
-  const seq = [{ op: "", fret }];
-  let k = pos;
-  while (k < n) {
-    const op = input[k];
-    if (!"hp/~\\^x".includes(op)) break;
-    // Suffix symbols — attach to current fret, no following fret needed
-    if (op === "~" || op === "^") {
-      seq[seq.length - 1].fret += op;
-      k++; continue;
-    }
-    // Mute after a note — attach to current fret
-    if (op === "x") {
-      seq[seq.length - 1].fret += op;
-      k++; continue;
-    }
-    // Prefix ops that need a following fret
-    const { fret: f, end } = readFret(k + 1);
-    if (!f) break;
-    seq.push({ op, fret: f }); k = end;
-  }
-  return { seq, end: k };
-}
-
-  while (i < n) {
-    safetyCounter++;
-    if (safetyCounter > SAFETY_LIMIT) {
-      console.warn("Parser safety limit hit — breaking to prevent freeze");
-      break;
-    }
-    const ch = input[i];
-    if (/\s/.test(ch)) { i++; continue; }
-
-    // Dash — space/beat
-    if (ch === "-") {
-      let j = i;
-      while (j < n && input[j] === "-") j++;
-      events.push({ type: "space", count: j - i });
-      i = j; continue;
-    }
-
-    // Chord
-    if (ch === "(") {
-  let j = i + 1, buf = "";
-  while (j < n && input[j] !== ")") { buf += input[j]; j++; }
-  i = j + 1;
-  const notes = [];
-  let ci = 0;
-  while (ci < buf.length) {
-    if (/\s/.test(buf[ci])) { ci++; continue; }
-    // Try to match a string label — longest first
-    let matched = null;
-    for (const { string, label } of labelsSorted) {
-      if (buf.slice(ci, ci + label.length) === label) {
-        matched = { string, labelLen: label.length }; break;
-      }
-    }
-    // Case-insensitive fallback
-    if (!matched) {
-      for (const { string, label } of labelsSorted) {
-        if (buf.slice(ci, ci + label.length).toLowerCase() === label.toLowerCase()) {
-          matched = { string, labelLen: label.length }; break;
-        }
-      }
-    }
-    if (matched) {
-      ci += matched.labelLen;
-      // Read fret
-      let fret = "";
-      if (ci < buf.length && buf[ci] === "x") {
-        fret = "x"; ci++;
-      } else {
-        while (ci < buf.length && /[0-9]/.test(buf[ci])) { fret += buf[ci]; ci++; }
-      }
-      // Read suffix symbols
-      let suffix = "";
-      while (ci < buf.length && "~^".includes(buf[ci])) { suffix += buf[ci]; ci++; }
-      notes.push({ string: matched.string, fret: fret + suffix });
-    } else { ci++; }
-  }
-  events.push({ type: "chord", notes }); continue;
-}
-
-    // Style prefix before a string
-    let stylePrefix = "";
-    while (i < n && "hp/~b\\^".includes(input[i]) && !getMatchingString(i)) {
-      stylePrefix += input[i]; i++;
-    }
-
-    // String note
-    const match = getMatchingString(i);
-    if (match) {
-      i += match.labelLen;
-      const { fret, end } = readFret(i);
-      i = end;
-      const { seq, end: end2 } = readTechniques(i, (stylePrefix || "") + fret);
-      i = end2;
-      seq.forEach(step => {
-        events.push({ type: "note", string: match.string, fret: step.op ? step.op + step.fret : step.fret });
-      }); continue;
-    }
-
-    i++;
-  }
-  return events;
-}
-
-function renderGrid(events, strings) {
-  const grid = {};
-  strings.forEach(s => (grid[s] = []));
-
-  const pushColumn = () => strings.forEach(s => grid[s].push("-"));
-
-  const write = (stringKey, val) => {
-    if (grid[stringKey]) grid[stringKey][grid[stringKey].length - 1] = val;
-  };
-
-  events.forEach(ev => {
-    if (ev.type === "space") {
-      for (let i = 0; i < ev.count; i++) pushColumn();
-    } else if (ev.type === "chord") {
-      pushColumn();
-      ev.notes.forEach(n => write(n.string, n.fret));
-    } else if (ev.type === "note") {
-      pushColumn();
-      write(ev.string, ev.fret);
-    }
-  });
-
-  const maxLen = Math.max(...strings.map(s => grid[s].length), 0);
-  strings.forEach(s => { while (grid[s].length < maxLen) grid[s].push("-"); });
-  return grid;
-}
-
-function normaliseColumns(grid, strings) {
-  if (!strings.length) return grid;
-  const numCols = grid[strings[0]].length;
-  for (let col = 0; col < numCols; col++) {
-    let maxW = 1;
-    strings.forEach(s => { if (grid[s][col] && grid[s][col].length > maxW) maxW = grid[s][col].length; });
-    strings.forEach(s => {
-      const v = grid[s][col] || "-";
-      grid[s][col] = v.length < maxW ? v + "-".repeat(maxW - v.length) : v;
-    });
-  }
-  return grid;
-}
-
-function buildTabLines(text, strings, labelsMap, wrapAt) {
-  if (!text || !strings.length) return [];
-  text = text.replace(/[–—−]/g, "-");
-  const parts = text.split("\n").filter(p => p.trim() !== "");
-  const allLines = [];
-
-  parts.forEach((part, partIdx) => {
-    const events = parseEvents(part, strings, labelsMap);
-    const grid = renderGrid(events, strings);
-    strings.forEach(s => { grid[s].push("-", "-", "-"); });
-    normaliseColumns(grid, strings);
-
-    // Max label length for prefix alignment
-    const maxLabelLen = Math.max(...strings.map(s => (labelsMap[s] || s[0]).length));
-    const rows = strings.map(s => {
-      const lbl = (labelsMap[s] || s[0]);
-      const prefix = lbl.padEnd(maxLabelLen, " ") + "|";
-      return { prefix, cols: grid[s] };
-    });
-
-    if (wrapAt && wrapAt > 0) {
-      const totalCols = rows[0].cols.length;
-      let colStart = 0;
-      while (colStart < totalCols) {
-        rows.forEach(row => allLines.push(row.prefix + row.cols.slice(colStart, colStart + wrapAt).join("")));
-        colStart += wrapAt;
-        if (colStart < totalCols) allLines.push("");
-      }
-    } else {
-      rows.forEach(row => allLines.push(row.prefix + row.cols.join("")));
-    }
-    if (partIdx < parts.length - 1) allLines.push("");
-  });
-  return allLines;
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // Glossary data
 // ─────────────────────────────────────────────────────────────────────────────
 
 const GLOSSARY = [
   { sym: "E5",     desc: "Play string E on fret 5. Type the string label then the fret number." },
   { sym: "()",     desc: "Chord — wrap notes played together. e.g. (G2B3e2) strums all three strings simultaneously." },
-  { sym: "-",      desc: "Space or beat separator. Adds blank column width between notes." },
+  { sym: "-",      desc: "A space or adjacent plain notes adds one dash. A typed dash run adds one extra dash." },
   { sym: "/",      desc: "Slide Up — shift to a higher pitch. e.g. G2/5" },
   { sym: "\\",     desc: "Slide Down — shift to a lower pitch. e.g. G5\\2" },
   { sym: "h",      desc: "Hammer-on — fret note with a tap-down motion. e.g. E1h2" },
   { sym: "p",      desc: "Pull-off — fret note by pulling the finger away. e.g. E2p1" },
   { sym: "~",      desc: "Vibrato — shake string for pitch variation. Always displays after fret. e.g. E4~ or ~E4 both display as 4~" },
   { sym: "x",      desc: "Dead note — muted string, no fret needed. e.g. Ex displays as x on E string." },
-  { sym: "^",      desc: "Bend — push string to raise pitch. Always displays after fret. e.g. A5^ displays as 5^" },
+  { sym: "^ / b",  desc: "Bend — attaches after the fret. E2b4 displays 2b4. Use ^ when b is a tuning string label." },
+  { sym: "4d",    desc: "In tunings with three matching note names, the octave identifies the string (e.g. 4d3 means fret 3 on D4)." },
   { sym: "Prefix", desc: "Style symbols before a note apply to that note. e.g. hE2 = hammer onto E fret 2. The - clears any pending state." },
 ];
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Main App
 // ─────────────────────────────────────────────────────────────────────────────
+
+// Web only. Set these public build variables only after site approval,
+// privacy/consent setup and disabling Auto ads. No ad requests in preview.
+function StudioBanner({ position }) {
+  const { width } = useWindowDimensions();
+  const wide = width >= 900;
+  const mobile = !wide && position === "bottom";
+  const key = mobile ? "mobile" : position;
+  const size = mobile ? { width: 320, height: 50 } : { width: 728, height: 90 };
+  const preview = new URLSearchParams(window.location.search).get("banners") === "preview";
+  const client = process.env.EXPO_PUBLIC_ADSENSE_CLIENT;
+  const slot = {
+    top: process.env.EXPO_PUBLIC_ADSENSE_TOP,
+    bottom: process.env.EXPO_PUBLIC_ADSENSE_BOTTOM,
+    mobile: process.env.EXPO_PUBLIC_ADSENSE_MOBILE,
+  }[key];
+  const live = window.location.protocol === "https:" &&
+    window.location.hostname === process.env.EXPO_PUBLIC_ADSENSE_HOST &&
+    /^ca-pub-[0-9]{16}$/.test(client) && /^[0-9]+$/.test(slot);
+  if ((!wide && !mobile) || width < size.width + 24 || (!preview && !live)) return null;
+  return (
+    <View testID={"banner-" + key} style={{ alignSelf: "center", marginVertical: 32, ...size }}>
+      {preview ? (
+        <View style={{ flex: 1, justifyContent: "center", alignItems: "center",
+          backgroundColor: "#f6eddc", borderColor: "#a88557", borderWidth: 1, borderRadius: 6 }}>
+          <Text style={{ color: "#553d23", fontSize: 13 }}>
+            Banner preview · {size.width} × {size.height}
+          </Text>
+        </View>
+      ) : <DisplayAd key={key} client={client} slot={slot} size={size} />}
+    </View>
+  );
+}
+
+function DisplayAd({ client, slot, size }) {
+  const node = useRef(null);
+  useEffect(() => {
+    const el = node.current;
+    if (!el || el.dataset.requested) return;
+    el.dataset.requested = "true";
+    if (!document.getElementById("studio-adsense")) {
+      const script = document.createElement("script");
+      script.id = "studio-adsense";
+      script.async = true;
+      script.crossOrigin = "anonymous";
+      script.src = "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=" + client;
+      document.head.appendChild(script);
+    }
+    try {
+      (window.adsbygoogle = window.adsbygoogle || []).push({});
+    } catch {
+      // Keep the editor usable if ads are blocked.
+    }
+  }, [client]);
+  return <ins ref={node} className="adsbygoogle" style={{ display: "inline-block", ...size }}
+    data-ad-client={client} data-ad-slot={slot} />;
+}
 
 export default function App() {
   const insets = useSafeAreaInsets();
@@ -456,6 +210,8 @@ export default function App() {
   const [wrapAt, setWrapAt]             = useState(40);
   const [savedTabs, setSavedTabs]       = useState([]);
   const [copyMsg, setCopyMsg]           = useState("");
+  const [storageStatus, setStorageStatus] = useState("loading");
+  const [storageWarning, setStorageWarning] = useState("");
 
   // Input cursor tracking
   const inputRef = useRef(null);
@@ -487,43 +243,55 @@ const [chordBuffer, setChordBuffer]     = useState("");
   // ── Derived ───────────────────────────────────────────────────────────────
   const currentStrings = useMemo(() => PRESETS[tuningKey]?.strings || PRESETS["Standard Guitar"].strings, [tuningKey]);
   const labelsMap = useMemo(() => getDifferentiatedLabels(currentStrings), [currentStrings]);
-  const outputLines = useMemo(() => buildTabLines(input, currentStrings, labelsMap, wrapAt), [input, currentStrings, labelsMap, wrapAt]);
+  const { lines: outputLines, warnings: parseWarnings } = useMemo(() => buildTab(input, currentStrings, labelsMap, wrapAt), [input, currentStrings, labelsMap, wrapAt]);
   const tabText = useMemo(() => outputLines.join("\n"), [outputLines]);
 
-  // ── Persistence ───────────────────────────────────────────────────────────
+  // Restore saved data before allowing any writes.
   useEffect(() => {
-    (async () => {
-      try {
-        const [si, st, ss, sdm, sw] = await Promise.all([
-          AsyncStorage.getItem(STORAGE_INPUT),
-          AsyncStorage.getItem(STORAGE_TUNING),
-          AsyncStorage.getItem(STORAGE_SAVED),
-          AsyncStorage.getItem(STORAGE_DARKMODE),
-          AsyncStorage.getItem(STORAGE_WRAP),
-        ]);
-        if (si  !== null) setInput(si);
-        if (st  !== null && PRESETS[st]) setTuningKey(st);
-        if (ss  !== null) setSavedTabs(JSON.parse(ss));
-        if (sdm !== null) setDarkOverride(JSON.parse(sdm));
-        if (sw  !== null) setWrapAt(JSON.parse(sw));
-      } catch (_) {}
-    })();
+    let cancelled = false;
+    readSavedState(AsyncStorage).then(data => {
+      if (cancelled) return;
+      if (data.input !== undefined) setInput(data.input);
+      if (PRESETS[data.tuningKey]) setTuningKey(data.tuningKey);
+      if (data.savedTabs !== undefined) setSavedTabs(data.savedTabs);
+      if (data.darkOverride !== undefined) setDarkOverride(data.darkOverride);
+      if (data.wrapAt !== undefined) setWrapAt(data.wrapAt);
+      setStorageStatus("ready");
+    }).catch(() => {
+      if (cancelled) return;
+      setStorageWarning("Saved data could not be loaded. Changes will not be stored until you restart successfully.");
+      setStorageStatus("error");
+    });
+    return () => { cancelled = true; };
   }, []);
 
-  useEffect(() => { AsyncStorage.setItem(STORAGE_INPUT,    input).catch(() => {}); }, [input]);
-  useEffect(() => { AsyncStorage.setItem(STORAGE_TUNING,   tuningKey).catch(() => {}); }, [tuningKey]);
-  useEffect(() => { AsyncStorage.setItem(STORAGE_SAVED,    JSON.stringify(savedTabs)).catch(() => {}); }, [savedTabs]);
-  useEffect(() => { AsyncStorage.setItem(STORAGE_WRAP,     JSON.stringify(wrapAt)).catch(() => {}); }, [wrapAt]);
+  const persist = useCallback((name, value) => {
+    writeSavedState(AsyncStorage, storageStatus === "ready", name, value)
+      .catch(() => setStorageWarning("Could not save to device storage. Copy important work before closing."));
+  }, [storageStatus]);
 
-  const setDarkMode = useCallback((val) => {
-    setDarkOverride(val);
-    AsyncStorage.setItem(STORAGE_DARKMODE, JSON.stringify(val)).catch(() => {});
+  useEffect(() => { persist("input", input); }, [input, persist]);
+  useEffect(() => { persist("tuningKey", tuningKey); }, [tuningKey, persist]);
+  useEffect(() => { persist("savedTabs", savedTabs); }, [savedTabs, persist]);
+  useEffect(() => { persist("wrapAt", wrapAt); }, [wrapAt, persist]);
+  useEffect(() => { persist("darkOverride", darkOverride); }, [darkOverride, persist]);
+
+  const setDarkMode = useCallback(val => setDarkOverride(val), []);
+
+  const resetButtonInput = useCallback(() => {
+    setPendingStyle("");
+    setPendingSuffix("");
+    setPendingMute(false);
+    setPendingString(null);
+    setLastString(null);
+    setChordMode(false);
+    setChordBuffer("");
   }, []);
 
   // ── Insert token at cursor ─────────────────────────────────────────────────
   const insertToken = useCallback((token) => {
-    const start = selection.start;
-    const end = selection.end;
+    const start = Math.max(0, Math.min(input.length, selection.start));
+    const end = Math.max(start, Math.min(input.length, selection.end));
     const newText = input.substring(0, start) + token + input.substring(end);
     setInput(newText);
     const newPos = start + token.length;
@@ -607,7 +375,7 @@ const [chordBuffer, setChordBuffer]     = useState("");
   setPendingSuffix("");
   setPendingMute(false);
   setPendingString(null);
-}, [chordMode, chordBuffer, pendingString, labelsMap, insertToken, pendingMute]);
+}, [chordMode, pendingString, lastString, labelsMap, insertToken]);
 
   const handleStringBtn = useCallback((stringKey) => {
   if (chordMode) {
@@ -641,6 +409,8 @@ const [chordBuffer, setChordBuffer]     = useState("");
   setPendingString(null);
 }, [chordMode, chordBuffer, insertToken]);
   
+const flashMsg = useCallback((msg) => { setCopyMsg(msg); setTimeout(() => setCopyMsg(""), 2000); }, []);
+
 const handleFretBtn = useCallback((fret) => {
   if (chordMode) {
     if (!pendingString) return;
@@ -652,7 +422,7 @@ const handleFretBtn = useCallback((fret) => {
 
   const activeString = pendingString || lastString;
   if (!activeString) {
-    insertToken(fret);
+    flashMsg("Select a string first");
     return;
   }
 
@@ -673,16 +443,43 @@ const handleFretBtn = useCallback((fret) => {
   setPendingMute(false);
   setPendingString(null);
   setLastString(activeString);
-}, [chordMode, pendingString, lastString, pendingStyle, pendingSuffix, labelsMap, insertToken]);
+}, [chordMode, pendingString, lastString, pendingStyle, pendingSuffix, labelsMap, insertToken, flashMsg]);
   
   // ── Clipboard / Share ─────────────────────────────────────────────────────
-  const flashMsg = (msg) => { setCopyMsg(msg); setTimeout(() => setCopyMsg(""), 2000); };
+
 
   const copyToClipboard = useCallback(async () => {
     if (!tabText) return;
-    try { await Clipboard.setStringAsync(tabText); flashMsg("✓ Copied!"); }
+    try {
+      let copied;
+      if (Platform.OS === "web") {
+        // Expo's web fallback may report success even when execCommand returns
+        // false. Verify the browser result rather than claiming a failed copy.
+        try {
+          await navigator.clipboard.writeText(tabText);
+          copied = true;
+        } catch (_) {
+          const previousFocus = document.activeElement;
+          const field = document.createElement("textarea");
+          field.value = tabText;
+          field.setAttribute("readonly", "");
+          field.style.cssText = "position:fixed;left:0;top:0;opacity:0;pointer-events:none";
+          document.body.appendChild(field);
+          try {
+            field.select();
+            copied = document.execCommand("copy") === true;
+          } finally {
+            field.remove();
+            previousFocus?.focus?.({ preventScroll: true });
+          }
+        }
+      } else {
+        copied = await Clipboard.setStringAsync(tabText);
+      }
+      flashMsg(copied ? "✓ Copied!" : "Copy failed");
+    }
     catch (_) { flashMsg("Copy failed"); }
-  }, [tabText]);
+  }, [tabText, flashMsg]);
 
   const shareTab = useCallback(async () => {
     if (!tabText) return;
@@ -719,18 +516,30 @@ const updateLoadedTab = useCallback(() => {
 }, [loadedTabId, input, tuningKey, wrapAt, saveNotes]);
 
   const loadTab = useCallback((entry) => {
+  resetButtonInput();
+  setSelection({ start: entry.input.length, end: entry.input.length });
   setInput(entry.input);
   if (PRESETS[entry.tuningKey]) setTuningKey(entry.tuningKey);
   if (entry.wrapAt !== undefined) setWrapAt(entry.wrapAt);
   setLoadedTabId(entry.id);
   setActiveTab(0);
   flashMsg("✓ Loaded!");
-}, []);
+}, [resetButtonInput, flashMsg]);
 
   const deleteTab = useCallback((id) => {
+    const remove = () => {
+      setSavedTabs(prev => prev.filter(t => t.id !== id));
+      setLoadedTabId(current => current === id ? null : current);
+    };
+    // React Native Web's Alert.alert is a no-op. Use a real confirmation
+    // in the browser while keeping the existing Android/iOS dialog.
+    if (Platform.OS === "web") {
+      if (window.confirm("Remove this saved tab?")) remove();
+      return;
+    }
     Alert.alert("Delete Tab", "Remove this saved tab?", [
       { text: "Cancel", style: "cancel" },
-      { text: "Delete", style: "destructive", onPress: () => setSavedTabs(prev => prev.filter(t => t.id !== id)) },
+      { text: "Delete", style: "destructive", onPress: remove },
     ]);
   }, []);
 
@@ -752,20 +561,23 @@ const updateLoadedTab = useCallback(() => {
   const renderStudio = () => (
     <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 12 }} keyboardShouldPersistTaps="handled">
 
+      {Platform.OS === "web" && <StudioBanner position="top" />}
       {/* ── Input card ── */}
       <View style={s.card}>
         <View style={s.cardRow}>
           <Text style={[s.cardLabel, { color: T.amber }]}>Shorthand Input</Text>
-          <TouchableOpacity onPress={() => { setInput(""); setLoadedTabId(null); }} style={s.clearBtn}>
+          <TouchableOpacity onPress={() => { resetButtonInput(); setInput(""); setSelection({ start: 0, end: 0 }); setLoadedTabId(null); }} style={s.clearBtn}>
   <Text style={s.clearBtnTxt}>✕ Clear</Text>
 </TouchableOpacity>
         </View>
 
         <TextInput
           ref={inputRef}
+          testID="tab-input"
+          accessibilityLabel="Tab sentence input"
           style={s.inputField}
           value={input}
-          onChangeText={setInput}
+          onChangeText={text => { resetButtonInput(); setInput(text); }}
           onSelectionChange={e => setSelection(e.nativeEvent.selection)}
           placeholder="e.g. D2G2B3E2 or (E2A2D0G0B0e3)..."
           placeholderTextColor={T.textHint}
@@ -904,20 +716,24 @@ const updateLoadedTab = useCallback(() => {
           horizontal={false}
           nestedScrollEnabled
         >
-          <ScrollView horizontal showsHorizontalScrollIndicator>
+          <ScrollView testID="tab-preview-scroll" horizontal showsHorizontalScrollIndicator>
             {outputLines.length === 0 ? (
               <Text style={[s.tabPlaceholder, { color: T.textHint }]}>
                 {"Tab preview will appear here.\nEnter notation above to start."}
               </Text>
             ) : (
               <View>
-                {outputLines.map((line, i) => (
-                  <Text key={i} style={[s.tabLine, { color: T.tabText }]}>{line}</Text>
-                ))}
+                <Text testID="tab-preview-text" selectable allowFontScaling={false} style={[s.tabLine, { color: T.tabText }]}>{tabText}</Text>
               </View>
             )}
           </ScrollView>
         </ScrollView>
+        {parseWarnings.length > 0 && (
+          <Text style={[s.settingDetail, { color: T.textSecond, marginTop: 8 }]} accessibilityLiveRegion="polite">
+            {parseWarnings.slice(0, 3).join("\n")}
+            {parseWarnings.length > 3 ? "\n+" + (parseWarnings.length - 3) + " more" : ""}
+          </Text>
+        )}
       </View>
 
       {/* ── Settings card ── */}
@@ -952,6 +768,7 @@ const updateLoadedTab = useCallback(() => {
         <Text style={s.coffeeTxt}>☕  Love Tab Sentence? Buy me a coffee!</Text>
       </TouchableOpacity>
 
+      {Platform.OS === "web" && <StudioBanner position="bottom" />}
       <View style={{ height: 20 }} />
     </ScrollView>
   );
@@ -974,7 +791,7 @@ const updateLoadedTab = useCallback(() => {
           <View key={tab.id} style={s.card}>
             <View style={s.cardRow}>
               <Text style={[s.cardLabel, { color: T.text, flex: 1 }]}>{tab.name}</Text>
-              <TouchableOpacity onPress={() => deleteTab(tab.id)}>
+              <TouchableOpacity accessibilityRole="button" accessibilityLabel={`Delete ${tab.name}`} onPress={() => deleteTab(tab.id)}>
                 <Text style={{ color: T.red, fontWeight: "700" }}>✕</Text>
               </TouchableOpacity>
             </View>
@@ -1037,7 +854,7 @@ const updateLoadedTab = useCallback(() => {
   const renderSaveModal = () => {
   const loadedTab = savedTabs.find(t => t.id === loadedTabId);
   return (
-    <Modal visible={showSaveModal} transparent animationType="fade">
+    <Modal visible={showSaveModal} transparent animationType="fade" onRequestClose={() => setShowSaveModal(false)}>
       <View style={s.modalOverlay}>
         <View style={[s.modalBox, { backgroundColor: T.bgModal, borderColor: T.borderAccent }]}>
           <Text style={[s.modalTitle, { color: T.text }]}>
@@ -1108,7 +925,7 @@ const updateLoadedTab = useCallback(() => {
 };
 
   const renderTuningModal = () => (
-    <Modal visible={showTuningModal} animationType="slide">
+    <Modal visible={showTuningModal} animationType="slide" onRequestClose={() => setShowTuningModal(false)}>
       <SafeAreaView style={[s.modalFull, { backgroundColor: T.bgModal }]}>
         <Text style={[s.modalTitle, { color: T.text, padding: 16 }]}>Select Tuning</Text>
         <ScrollView>
@@ -1116,7 +933,7 @@ const updateLoadedTab = useCallback(() => {
             <TouchableOpacity
               key={key}
               style={[s.tuningRow, { borderColor: T.border }, key === tuningKey && { backgroundColor: T.btnPending }]}
-              onPress={() => { setTuningKey(key); setShowTuningModal(false); }}
+              onPress={() => { resetButtonInput(); setTuningKey(key); setShowTuningModal(false); }}
             >
               <View style={{ flex: 1 }}>
                 <Text style={[s.tuningName, { color: T.text }]}>{key}</Text>
@@ -1137,7 +954,7 @@ const updateLoadedTab = useCallback(() => {
   );
 
   const renderWrapModal = () => (
-    <Modal visible={showWrapModal} transparent animationType="fade">
+    <Modal visible={showWrapModal} transparent animationType="fade" onRequestClose={() => setShowWrapModal(false)}>
       <View style={s.modalOverlay}>
         <View style={[s.modalBox, { backgroundColor: T.bgModal, borderColor: T.borderAccent }]}>
           <Text style={[s.modalTitle, { color: T.text }]}>Line Wrapping</Text>
@@ -1183,9 +1000,16 @@ const updateLoadedTab = useCallback(() => {
   <SafeAreaView style={[s.safe, { backgroundColor: T.bg }]} edges={["top", "left", "right"]}>
     {renderHeader()}
     <View style={{ flex: 1 }}>
-      {activeTab === 0 && renderStudio()}
-      {activeTab === 1 && renderLibrary()}
-      {activeTab === 2 && renderGlossary()}
+      {storageWarning ? <Text style={[s.settingDetail, { padding: 12, color: T.text }]}>{storageWarning}</Text> : null}
+      {storageStatus === "loading" ? (
+        <Text style={[s.settingDetail, { padding: 16, color: T.text }]}>Loading saved tabs…</Text>
+      ) : (
+        <>
+          {activeTab === 0 && renderStudio()}
+          {activeTab === 1 && renderLibrary()}
+          {activeTab === 2 && renderGlossary()}
+        </>
+      )}
     </View>
     {renderNav()}
     {renderSaveModal()}
