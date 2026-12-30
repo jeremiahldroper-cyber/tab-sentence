@@ -15,7 +15,7 @@ import {
   Linking,
   Platform,
   useColorScheme,
-  Dimensions,
+  useWindowDimensions,
   Image,
 } from "react-native";
 import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
@@ -138,6 +138,63 @@ const GLOSSARY = [
 // ─────────────────────────────────────────────────────────────────────────────
 // Main App
 // ─────────────────────────────────────────────────────────────────────────────
+
+// Web only. Set these public build variables only after site approval,
+// privacy/consent setup and disabling Auto ads. No ad requests in preview.
+function StudioBanner({ position }) {
+  const { width } = useWindowDimensions();
+  const wide = width >= 900;
+  const mobile = !wide && position === "bottom";
+  const key = mobile ? "mobile" : position;
+  const size = mobile ? { width: 320, height: 50 } : { width: 728, height: 90 };
+  const preview = new URLSearchParams(window.location.search).get("banners") === "preview";
+  const client = process.env.EXPO_PUBLIC_ADSENSE_CLIENT;
+  const slot = {
+    top: process.env.EXPO_PUBLIC_ADSENSE_TOP,
+    bottom: process.env.EXPO_PUBLIC_ADSENSE_BOTTOM,
+    mobile: process.env.EXPO_PUBLIC_ADSENSE_MOBILE,
+  }[key];
+  const live = window.location.protocol === "https:" &&
+    window.location.hostname === process.env.EXPO_PUBLIC_ADSENSE_HOST &&
+    /^ca-pub-[0-9]{16}$/.test(client) && /^[0-9]+$/.test(slot);
+  if ((!wide && !mobile) || width < size.width + 24 || (!preview && !live)) return null;
+  return (
+    <View testID={"banner-" + key} style={{ alignSelf: "center", marginVertical: 32, ...size }}>
+      {preview ? (
+        <View style={{ flex: 1, justifyContent: "center", alignItems: "center",
+          backgroundColor: "#f6eddc", borderColor: "#a88557", borderWidth: 1, borderRadius: 6 }}>
+          <Text style={{ color: "#553d23", fontSize: 13 }}>
+            Banner preview · {size.width} × {size.height}
+          </Text>
+        </View>
+      ) : <DisplayAd key={key} client={client} slot={slot} size={size} />}
+    </View>
+  );
+}
+
+function DisplayAd({ client, slot, size }) {
+  const node = useRef(null);
+  useEffect(() => {
+    const el = node.current;
+    if (!el || el.dataset.requested) return;
+    el.dataset.requested = "true";
+    if (!document.getElementById("studio-adsense")) {
+      const script = document.createElement("script");
+      script.id = "studio-adsense";
+      script.async = true;
+      script.crossOrigin = "anonymous";
+      script.src = "https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=" + client;
+      document.head.appendChild(script);
+    }
+    try {
+      (window.adsbygoogle = window.adsbygoogle || []).push({});
+    } catch {
+      // Keep the editor usable if ads are blocked.
+    }
+  }, [client]);
+  return <ins ref={node} className="adsbygoogle" style={{ display: "inline-block", ...size }}
+    data-ad-client={client} data-ad-slot={slot} />;
+}
 
 export default function App() {
   const insets = useSafeAreaInsets();
@@ -504,6 +561,7 @@ const updateLoadedTab = useCallback(() => {
   const renderStudio = () => (
     <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 12 }} keyboardShouldPersistTaps="handled">
 
+      {Platform.OS === "web" && <StudioBanner position="top" />}
       {/* ── Input card ── */}
       <View style={s.card}>
         <View style={s.cardRow}>
@@ -710,6 +768,7 @@ const updateLoadedTab = useCallback(() => {
         <Text style={s.coffeeTxt}>☕  Love Tab Sentence? Buy me a coffee!</Text>
       </TouchableOpacity>
 
+      {Platform.OS === "web" && <StudioBanner position="bottom" />}
       <View style={{ height: 20 }} />
     </ScrollView>
   );
